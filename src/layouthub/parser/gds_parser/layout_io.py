@@ -1,4 +1,6 @@
 # lib/parser/gds_parser/layout_io.py
+from collections import defaultdict
+from copy import copy
 from pathlib import Path
 import re
 from typing import List, Optional, Generator, Literal, Set, Tuple, Union
@@ -21,8 +23,10 @@ class LayoutIo(BaseParser):
     """
     def __init__(self, file_path: Union[str, Path]):
         super().__init__(file_path)
-        self.lib: Optional[gdstk.Library] = None
+        self._lib: Optional[gdstk.Library] = None
         self._format: Optional[Literal["gds", "oas"]] = None
+        self._cells: dict[str, gdstk.Cell] = {}  # 记录cell名到cell对象的映射,用于快速查找
+        self._ref_cell_recorder = defaultdict(set)  # 记录每个cell被哪些cell引用,用于删除cell时清理引用
 
     @property
     def format(self) -> Optional[Literal["gds", "oas"]]:
@@ -35,6 +39,28 @@ class LayoutIo(BaseParser):
                 self._format = "oas"
         return self._format
 
+    @property
+    def ref_cell_recorder(self) -> dict:
+        """获取cell引用记录字典,键为cell名,值为引用它的cell名集合"""
+        if not self._ref_cell_recorder:
+            for cell in self.lib.cells:
+                for ref in cell.references:
+                    self._ref_cell_recorder[ref.cell.name].add(cell.name)
+        return self._ref_cell_recorder
+
+    @property
+    def cells(self) -> dict[str, gdstk.Cell]:
+        """获取cell名到cell对象的映射字典"""
+        if not self._cells:
+            self._cells = {cell.name: cell for cell in self.lib.cells}
+        return self._cells
+
+    @property
+    def lib(self) -> Optional[gdstk.Library]:
+        if self._lib is None:
+            self.parse()
+        return self._lib
+    
     def parse(self) -> "LayoutIo":
         if self.lib is not None:
             logger.warning("Library already loaded, skip re-read")
@@ -63,10 +89,10 @@ class LayoutIo(BaseParser):
     def get_cell_by_name(self, cell_name: str) -> gdstk.Cell:
         if self.lib is None:
             raise LayoutIoError("Library not parsed, call parse() first")
-        for cell in self.lib.cells:
-            if cell.name == cell_name:
-                return cell
-        raise LayoutIoError(f"Cell '{cell_name}' not found")
+        cell = self.cells.get(cell_name)
+        if cell is None:
+            raise LayoutIoError(f"Cell '{cell_name}' not found in library")
+        return cell
 
     def find_cells_by_pattern(self, pattern: str) -> List[gdstk.Cell]:
         import re
@@ -74,16 +100,52 @@ class LayoutIo(BaseParser):
         return [cell for cell in self.lib.cells if pat.search(cell.name)]
 
     def iterate_all_cells(self) -> Generator[gdstk.Cell, None, None]:
-        if self.lib is None:
-            raise LayoutIoError("Library not parsed, call parse() first")
         for cell in self.lib.cells:
             yield cell
 
     def add_cell(self, cell: gdstk.Cell):
-        if self.lib is None:
-            raise LayoutIoError("Library not parsed")
         self.lib.add(cell)
+        self._cells[cell.name] = cell
         logger.debug(f"Add cell: {cell.name}")
+
+    def remove_cell(self, cell_name: str, hierarchy: bool = True):
+        cell = self.get_cell_by_name(cell_name)
+        if hierarchy:
+            for ref in cell.references:
+                if len(self.ref_cell_recorder[ref.cell.name]) == 1:  # 只被当前 cell 引用
+                    self.remove_cell(ref.cell.name, hierarchy=True)
+                    self._ref_cell_recorder.pop(ref.cell.name, None)
+        # 删除 cell 前，先清理引用它的 cell 中的引用
+        cells_ref = self._ref_cell_recorder.get(cell_name, set())
+        for m_cell in cells_ref:
+            m_cell_obj = self.get_cell_by_name(m_cell)
+            to_remove = [ref for ref in m_cell_obj.references if ref.cell.name == cell_name]
+            m_cell_obj.remove(*to_remove)
+
+        # 从 library 中移除 cell
+        self.lib.remove(cell)
+        self._cells.pop(cell_name, None)
+        self._ref_cell_recorder.pop(cell_name, None)
+        logger.info(f"Removed cell '{cell_name}'")
+
+    def flatten_by_rule(self, target_rule, reserve_rule) -> gdstk.Cell:
+        target_pattern = "|".join(re.escape(item) for item in target_rule)
+        reserve_pattern = "|".join(re.escape(item) for item in reserve_rule)
+        target_cells = {cell for cell in self.lib.cells if re.search(target_pattern, cell.name)}
+        if not target_cells:
+            logger.info(f"No cell matched by {target_cells}")
+            return None
+        for target_cell in target_cells:
+            reserve_refs = {ref for ref in target_cell.references if re.search(reserve_pattern, ref.cell.name)}
+            flatten_refs = [ref for ref in target_cell.references if ref not in reserve_refs]
+            labels_before = copy(target_cell.labels)
+            target_cell.remove(*reserve_refs)
+            target_cell.flatten()
+            labels_to_remove = [label for label in target_cell.labels if label not in labels_before]
+            target_cell.remove(*labels_to_remove)
+            target_cell.add(*reserve_refs)
+            for ref in flatten_refs:
+                self.remove_cell
 
     def remove_dummy_cells(
         self,
@@ -95,8 +157,6 @@ class LayoutIo(BaseParser):
         :param match_list: cell 名称匹配子串列表，默认使用 DMY_MATCH_LIST
         :param dry_run: 是否仅统计、不执行删除
         """
-        if self.lib is None:
-            raise LayoutIoError("Call parse() first")
         if match_list is None:
             match_list = DMY_MATCH_LIST
         if not match_list:
@@ -142,8 +202,6 @@ class LayoutIo(BaseParser):
 
     def save(self) -> None:
         """原地保存,按原文件后缀自动选择gds/oas格式"""
-        if self.lib is None:
-            raise LayoutIoError("Library not parsed")
         logger.info(f"Overwrite save to {self.file_path}")
         if self.format == "gds":
             self.lib.write_gds(str(self.file_path))
@@ -153,8 +211,6 @@ class LayoutIo(BaseParser):
     def save_as(self, out_path: Union[str, Path]) -> None:
         """另存为,自动根据输出文件名后缀选格式"""
         out_path = Path(out_path)
-        if self.lib is None:
-            raise LayoutIoError("Library not parsed")
         out_suffix = out_path.suffix.lower()
         logger.info(f"Save layout to {out_path}")
         if out_suffix == ".gds":

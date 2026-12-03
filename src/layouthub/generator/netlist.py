@@ -12,6 +12,7 @@ class NetlistCell:
         self._name = name
         self._ports = ports
         self._instances: List[str] = []
+        self._counter: int = 0  # 用于生成唯一的实例名称
 
     @property
     def name(self) -> str:
@@ -28,18 +29,25 @@ class NetlistCell:
     def update_ports(self, new_ports: List[str]) -> None:
         self._ports = new_ports
 
-    def add_instance(self, instance_name: str) -> None:
-        self._instances.append(instance_name)
+    def add_instance(self, cell_name: str, instance_name: str = None, 
+                     ports: List[str] = None, parameters: Dict[str, str] = None) -> None:
+        if instance_name is None:
+            instance_name = f"X{self._counter}"
+            self._counter += 1
+        new_instance = DeviceInstance(instance_name, device_name=cell_name, ports=ports,
+                                      parameters=parameters)
+        self._instances.append(new_instance)
 
 
 class DeviceInstance:
     """Holds data parsed from one instance line inside a subckt."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, device_name: str = None, ports: List[str] = None, 
+                 parameters: Dict[str, str] = None) -> None:
         self._name: str = name
-        self.connections: List[str] = []
-        self.device_name: Optional[str] = None
-        self.parameters: Dict[str, str] = {}
+        self.connections: List[str] = ports or []
+        self.device_name: Optional[str] = device_name
+        self.parameters: Dict[str, str] = parameters or {}
 
     @property
     def code(self) -> str:
@@ -93,10 +101,10 @@ class NetlistLibrary:
 
         for cell in self.cells.values():
             cdl_lines.append(f".SUBCKT {cell.name} {' '.join(cell.ports)}")
-            for instance_name in cell.instances:
-                connections = " ".join(cell.ports)  # Placeholder for actual connections
-                parameters = " ".join(f"{k}={v}" for k, v in cell.parameters.items())
-                cdl_lines.append(f"{instance_name} {connections} {cell.name} {parameters}")
+            for instance in cell.instances:
+                connections = " ".join(instance.ports)  # Placeholder for actual connections
+                parameters = " ".join(f"{k}={v}" for k, v in instance.parameters.items())
+                cdl_lines.append(f"{instance.name} {connections} {instance.device_name} {parameters}")
             cdl_lines.append(".ENDS")
 
         # Write to a CDL file (this is just a placeholder, actual file writing code would go here)
