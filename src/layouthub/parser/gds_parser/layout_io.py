@@ -62,16 +62,12 @@ class LayoutIo(BaseParser):
         return self._lib
     
     def parse(self) -> "LayoutIo":
-        if self.lib is not None:
-            logger.warning("Library already loaded, skip re-read")
-            return self
-
         try:
             logger.info(f"Start reading layout file: {self.file_path}")
             if self.format == "gds":
-                self.lib = gdstk.read_gds(str(self.file_path))
+                self._lib = gdstk.read_gds(str(self.file_path))
             elif self.format == "oas":
-                self.lib = gdstk.read_oas(str(self.file_path))
+                self._lib = gdstk.read_oas(str(self.file_path))
             else:
                 raise LayoutIoError(f"Unsupported file format: {self.format}, only .gds/.oas")
 
@@ -87,11 +83,9 @@ class LayoutIo(BaseParser):
         return self.lib.top_level()
 
     def get_cell_by_name(self, cell_name: str) -> gdstk.Cell:
-        if self.lib is None:
-            raise LayoutIoError("Library not parsed, call parse() first")
         cell = self.cells.get(cell_name)
         if cell is None:
-            raise LayoutIoError(f"Cell '{cell_name}' not found in library")
+            logger.warning(f"Cell '{cell_name}' not found in layout")
         return cell
 
     def find_cells_by_pattern(self, pattern: str) -> List[gdstk.Cell]:
@@ -110,15 +104,17 @@ class LayoutIo(BaseParser):
 
     def remove_cell(self, cell_name: str, hierarchy: bool = True):
         cell = self.get_cell_by_name(cell_name)
-        if hierarchy:
-            for ref in cell.references:
-                if len(self.ref_cell_recorder[ref.cell.name]) == 1:  # 只被当前 cell 引用
-                    self.remove_cell(ref.cell.name, hierarchy=True)
-                    self._ref_cell_recorder.pop(ref.cell.name, None)
+        if cell is None:
+            logger.warning(f"Cell '{cell_name}' not found, skip remove")
+            return
+        
         # 删除 cell 前，先清理引用它的 cell 中的引用
-        cells_ref = self._ref_cell_recorder.get(cell_name, set())
-        for m_cell in cells_ref:
-            m_cell_obj = self.get_cell_by_name(m_cell)
+        ref_parent_cells = self.ref_cell_recorder.get(cell_name, set())
+        for m_cell_name in ref_parent_cells:
+            m_cell_obj = self.get_cell_by_name(m_cell_name)
+            if m_cell_obj is None:
+                logger.warning(f"Referenced cell '{m_cell_name}' not found, skip remove reference")
+                continue
             to_remove = [ref for ref in m_cell_obj.references if ref.cell.name == cell_name]
             m_cell_obj.remove(*to_remove)
 
@@ -128,6 +124,11 @@ class LayoutIo(BaseParser):
         self._ref_cell_recorder.pop(cell_name, None)
         logger.info(f"Removed cell '{cell_name}'")
 
+        if hierarchy:
+            all_children = cell.dependencies(True)
+            for child in all_children:
+                self.remove_cell(child.name, hierarchy=False)
+
     def flatten_by_rule(self, target_rule, reserve_rule) -> gdstk.Cell:
         target_pattern = "|".join(re.escape(item) for item in target_rule)
         reserve_pattern = "|".join(re.escape(item) for item in reserve_rule)
@@ -136,7 +137,10 @@ class LayoutIo(BaseParser):
             logger.info(f"No cell matched by {target_cells}")
             return None
         for target_cell in target_cells:
-            reserve_refs = {ref for ref in target_cell.references if re.search(reserve_pattern, ref.cell.name)}
+            if reserve_pattern:
+                reserve_refs = {ref for ref in target_cell.references if re.search(reserve_pattern, ref.cell.name)}
+            else:
+                reserve_refs = set()
             flatten_refs = [ref for ref in target_cell.references if ref not in reserve_refs]
             labels_before = copy(target_cell.labels)
             target_cell.remove(*reserve_refs)
@@ -145,7 +149,7 @@ class LayoutIo(BaseParser):
             target_cell.remove(*labels_to_remove)
             target_cell.add(*reserve_refs)
             for ref in flatten_refs:
-                self.remove_cell
+                self.remove_cell(ref.cell.name, hierarchy=True)
 
     def remove_dummy_cells(
         self,
